@@ -23,7 +23,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_track_point_in_time,
-    async_track_state_change,
+    async_track_state_change_event,
 )
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -457,6 +457,8 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         bypass_precheck: bool = False,
         allow_partial_activation: bool = False,
+        notify_override: bool = True,
+        auto_fallback: bool = True,
     ) -> None:
         """Program all configured locks with the guest code."""
         if self.code_active or not self.current_lock_code:
@@ -470,6 +472,35 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # First ensure old guest code is cleared from all configured slots.
             cleared_count = await self._clear_slots_for_checkin(locks, slots, count)
             if cleared_count < count:
+                # If strict clear verification fails due missing slot telemetry,
+                # immediately fall back to direct programming so activation remains hands-off.
+                if auto_fallback:
+                    await self._notify_ha(
+                        "Guest Check-in Retrying",
+                        (
+                            f"Strict clear verification returned {cleared_count}/{count}. "
+                            "Retrying with direct programming fallback now."
+                        ),
+                        "ownerrez_checkin_retrying",
+                    )
+                    await asyncio.sleep(_SETTLE_DELAY_SECONDS)
+                    await self._do_checkin(
+                        bypass_precheck=True,
+                        allow_partial_activation=False,
+                        notify_override=False,
+                        auto_fallback=False,
+                    )
+                    if self.code_active:
+                        await self._notify_ha(
+                            "Guest Check-in Auto-Recovered",
+                            (
+                                "Automatic fallback programming succeeded after "
+                                "strict pre-check verification failed."
+                            ),
+                            "ownerrez_checkin_auto_recovered",
+                        )
+                        return
+
                 self.code_active = False
                 await self._save_state()
                 self.async_update_listeners()
@@ -535,7 +566,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "ownerrez_checkin_incomplete",
             )
 
-        if bypass_precheck:
+        if bypass_precheck and notify_override:
             await self._notify_ha(
                 "Manual Activate Override",
                 (
@@ -678,14 +709,16 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._lock_device_ids[entry.device_id] = entity_id
 
         @callback
-        def _on_lock_change(entity_id: str, _old_state: Any, new_state: Any) -> None:
-            if new_state is None or new_state.state != "unlocked":
+        def _on_lock_change(event: Event) -> None:
+            entity_id = event.data.get("entity_id")
+            new_state = event.data.get("new_state")
+            if not entity_id or new_state is None or new_state.state != "unlocked":
                 return
             if not self.code_active:
                 return
             self.hass.async_create_task(self._handle_arrival(entity_id))
 
-        self._cancel_lock_listener = async_track_state_change(
+        self._cancel_lock_listener = async_track_state_change_event(
             self.hass, watch_entities, _on_lock_change
         )
 

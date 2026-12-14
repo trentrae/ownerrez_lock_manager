@@ -1,6 +1,6 @@
 # OwnerRez Lock Manager for Home Assistant
 
-**Version:** 2.0.16  
+**Version:** 2.0.17  
 [![HACS][hacs-badge]][hacs-url]
 
 Automatically manage smart lock codes for your vacation rental property by syncing booking data from OwnerRez. Lock codes are programmed a configurable number of minutes before guest check-in and automatically removed at checkout — all configured through the Home Assistant UI with no YAML editing required.
@@ -22,13 +22,16 @@ Automatically manage smart lock codes for your vacation rental property by synci
 - Startup recovery: if HA restarts mid-stay, locks are re-programmed automatically
 
 ### 📱 Notifications
-- Booking sync confirmations with guest details
-- Check-in activation alerts
-- Guest first-arrival detection (mobile push + HA notification)
-- All door activity logged to HA logbook
-- 24-hour advance check-in reminders
-- Same-day checkout reminders
-- Checkout completion confirmations
+Notifications appear in HA notifications and, if a Mobile Notify Target is
+set, on your phone. Each is sent **once per stay**, and the title names the
+guest on the booking (for example **Sheri Checked In**):
+- **<Guest> Checked In:** the guest's first unlock with their code
+- **<Guest>'s Code Not Programmed:** the code could not be put on every lock
+- **<Guest>'s Old Code Still on Lock:** after checkout, their code could not be cleared
+
+Routine events (booking synced, code activated, reminders, checkout, automatic
+repairs) are written to the Home Assistant log only, and every unlock is
+recorded in the logbook (Recent Unlock Events).
 
 ### 📊 Monitoring
 - Nine sensor entities expose real-time booking and lock status
@@ -96,7 +99,7 @@ All settings are entered through the UI. No `secrets.yaml` or package YAML files
 | **Lock Entities** | Select your lock entities from Home Assistant | `lock.front_door, lock.back_door` |
 | **Code Slots** | Code slot number for each lock (same order) | `5,5` |
 | **Primary Lock** | Select the main lock used for arrival detection | `lock.front_door` |
-| **Mobile Notify Target** | Optional phone or notify target (pick from the list or type one). Every alert is sent here as well as to HA notifications | `notify.mobile_app_iphone` |
+| **Mobile Notify Target** | Optional phone or notify target (pick from the list or type one). Check-in and problem alerts are sent here as well as to HA notifications | `notify.mobile_app_iphone` |
 | **Lock Service Type** | `zwave_js` (default) or `lock` | `zwave_js` |
 | **Check-in Buffer Minutes** | Minutes before check-in to activate code | `5` |
 | **Lookahead Days** | How many days ahead to fetch bookings | `90` |
@@ -166,7 +169,14 @@ strategy:
   type: custom:ownerrez-lock-manager
 ```
 
-**As a view inside an existing dashboard:** add a view and set it in YAML to:
+**As a tab in an existing dashboard, from the UI (v2.0.17+):** open the
+dashboard, click the pencil (edit), then **+** to add a view. Name it *Guest
+Activity*, keep the view type **Sections**, and save. In the new tab click
+**Create section** and pick **OwnerRez: Guest Stay** from the custom
+section list; do the same for **OwnerRez: Door Activity**.
+
+**As a tab in an existing dashboard, in YAML:** add a view, open its ⋮ menu →
+**Edit in YAML**, and use:
 
 ```yaml
 title: Guest Activity
@@ -463,6 +473,10 @@ If you previously used `ownerrez_lock_manager.yaml` in your `/config/packages/` 
 ---
 
 ## Changelog
+
+### v2.0.17
+- Notifications are now sent once per stay and only when they matter: **<Guest> Checked In** (first unlock with the guest code), **<Guest>'s Code Not Programmed**, and **<Guest>'s Old Code Still on Lock**. Titles name the guest on the booking. Routine events go to the log, and the phone no longer gets a push for every unlock
+- Added the Guest Activity dashboard as two sections, **OwnerRez: Guest Stay** and **OwnerRez: Door Activity**, in the Add section picker, so it can be added as a tab to an existing dashboard from the UI
 
 ### v2.0.16
 - Added a built-in **Guest Activity** dashboard: pick "OwnerRez Guest Activity" under Community dashboards in Add Dashboard (HA 2026.5+), or use `strategy: type: custom:ownerrez-lock-manager`. It is generated from live entities, so entity IDs never need editing

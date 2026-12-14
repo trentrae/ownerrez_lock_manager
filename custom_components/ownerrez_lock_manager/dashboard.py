@@ -115,10 +115,14 @@ def _entity_ids(hass: HomeAssistant, entry_id: str) -> dict[str, str | None]:
     }
 
 
-def build_view(
-    hass: HomeAssistant, entry_id: str, lock_entities: list[str], *, title: str, path: str
-) -> dict[str, Any]:
-    """Return the Guest Activity view config for one config entry."""
+def build_parts(
+    hass: HomeAssistant, entry_id: str, lock_entities: list[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Return the dashboard cards for one config entry, in two groups.
+
+    "stay": next booking, current stay, same-day alert, lock code health and
+    manual controls. "activity": lock control, recent unlocks, door history.
+    """
     ids = _entity_ids(hass, entry_id)
     values = {key: entity_id or _MISSING for key, entity_id in ids.items()}
     locks = list(dict.fromkeys(lock_entities))  # dedupe, keep order
@@ -149,9 +153,9 @@ def build_view(
     if buttons:
         column.append({"type": "entities", "title": "🔧 Manual Controls", "entities": buttons})
 
-    cards: list[dict[str, Any]] = [{"type": "vertical-stack", "cards": column}]
+    activity: list[dict[str, Any]] = []
     if locks:
-        cards += [
+        activity = [
             {
                 "type": "entities",
                 "title": "🔒 Lock Control",
@@ -171,7 +175,19 @@ def build_view(
                 "hours_to_show": 24,
             },
         ]
+    else:
+        activity = [
+            {"type": "markdown", "content": "## 🔒 Locks\n\nNo locks are configured for this property."}
+        ]
 
+    return {"stay": column, "activity": activity}
+
+
+def build_view(
+    parts: dict[str, list[dict[str, Any]]], *, title: str, path: str
+) -> dict[str, Any]:
+    """Return the Guest Activity view: the stay column, then the activity cards."""
+    cards = [{"type": "vertical-stack", "cards": parts["stay"]}, *parts["activity"]]
     return {"title": title, "path": path, "icon": "mdi:door-open", "cards": cards}
 
 
@@ -185,7 +201,11 @@ def build_view(
 def ws_dashboard(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Return Guest Activity views: one per property, or just the requested one."""
+    """Return the dashboard for each property, or just the requested one.
+
+    "views" feeds the dashboard and view strategies; "entries" carries each
+    property's two sections for the section strategies.
+    """
     coordinators: dict[str, Any] = hass.data.get(DOMAIN, {})
     entry_ids = list(coordinators)
     if wanted := msg.get("entry_id"):
@@ -196,17 +216,24 @@ def ws_dashboard(
 
     multiple = len(entry_ids) > 1
     views = []
+    entries = []
     for index, entry_id in enumerate(entry_ids, start=1):
         entry = hass.config_entries.async_get_entry(entry_id)
-        title = entry.title if multiple and entry else "Guest Activity"
-        path = f"guest-activity-{index}" if multiple else "guest-activity"
+        parts = build_parts(hass, entry_id, coordinators[entry_id].lock_entities)
         views.append(
             build_view(
-                hass,
-                entry_id,
-                coordinators[entry_id].lock_entities,
-                title=title,
-                path=path,
+                parts,
+                title=entry.title if multiple and entry else "Guest Activity",
+                path=f"guest-activity-{index}" if multiple else "guest-activity",
             )
         )
-    connection.send_result(msg["id"], {"views": views})
+        entries.append(
+            {
+                "entry_id": entry_id,
+                "title": entry.title if entry else "",
+                "sections": {
+                    name: {"type": "grid", "cards": cards} for name, cards in parts.items()
+                },
+            }
+        )
+    connection.send_result(msg["id"], {"views": views, "entries": entries})

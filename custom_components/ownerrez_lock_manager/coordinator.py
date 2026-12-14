@@ -165,6 +165,8 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._recent_slot_states: dict[str, dict[int, dict[str, Any]]] = {}
         # Serializes lock writes so check-in, checkout and repairs never interleave.
         self._lock_ops = asyncio.Lock()
+        # Alerts already sent for the current booking; each is sent only once.
+        self._sent_alerts: set[str] = set()
 
         # ΓöÇΓöÇ Scheduled-callback cancellers ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
         self._cancel_checkin: Any = None
@@ -180,6 +182,11 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _cfg(self) -> dict[str, Any]:
         """Merge data and options so options always win."""
         return {**self._entry.data, **self._entry.options}
+
+    @property
+    def _guest_label(self) -> str:
+        """Booking guest's name for alert titles, or a generic fallback."""
+        return self.current_guest_name or "Guest"
 
     @property
     def lock_entities(self) -> list[str]:
@@ -213,6 +220,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             iso = stored.get(key)
             setattr(self, key, dt_util.parse_datetime(iso) if iso else None)
         self.next_booking = self._restore_booking(stored.get("next_booking"))
+        self._sent_alerts = set(stored.get("sent_alerts") or [])
 
         self._register_lock_listener()
 
@@ -389,13 +397,6 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save_state()
             self.async_update_listeners()
 
-        await self._notify_ha(
-            "OwnerRez Booking Canceled",
-            f"Booking **{booking_id}** for **{guest}** is now '{status}' in OwnerRez. "
-            "It was removed and its lock code will not be programmed.",
-            "ownerrez_booking_canceled",
-        )
-
     def _normalize_booking(self, b: dict[str, Any]) -> dict[str, Any] | None:
         """Return normalized booking data or None when the booking is unusable."""
         if b.get("type") != "booking" or b.get("status") != "active":
@@ -513,7 +514,9 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return serialized
 
     async def _sync_booking(self, booking: dict[str, Any], notify: bool = True) -> None:
-        """Store new booking data, reschedule callbacks, and notify."""
+        """Store new booking data and reschedule callbacks."""
+        if booking["id"] != self.current_booking_id:
+            self._sent_alerts.clear()  # a new stay gets its own one-time alerts
         self.current_booking_id = booking["id"]
         self.current_guest_name = booking["guest_name"]
         self.current_lock_code = booking["door_code"]
@@ -524,15 +527,14 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_update_listeners()
 
         if notify and booking["door_code"]:
-            await self._notify_ha(
-                "OwnerRez Booking Synced",
-                (
-                    f"**Guest:** {booking['guest_name']}\n"
-                    f"**Check-in:** {booking['arrival']} at {booking['check_in_time']}\n"
-                    f"**Lock Code:** {booking['door_code']}\n\n"
-                    f"Code will be programmed {self.checkin_buffer_minutes} minute(s) before check-in."
-                ),
-                "ownerrez_booking_sync",
+            _LOGGER.info(
+                "OwnerRez: Booking %s synced for %s, check-in %s at %s; code is programmed "
+                "%s minute(s) before check-in",
+                booking["id"],
+                booking["guest_name"],
+                booking["arrival"],
+                booking["check_in_time"],
+                self.checkin_buffer_minutes,
             )
 
     # ΓöÇΓöÇ Scheduling ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -653,13 +655,10 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # If strict clear verification fails due missing slot telemetry,
                 # immediately fall back to direct programming so activation remains hands-off.
                 if auto_fallback:
-                    await self._notify_ha(
-                        "Guest Check-in Retrying",
-                        (
-                            f"Strict clear verification returned {cleared_count}/{count}. "
-                            "Retrying with direct programming fallback now."
-                        ),
-                        "ownerrez_checkin_retrying",
+                    _LOGGER.warning(
+                        "OwnerRez: Pre-check clear verified %s/%s; retrying with direct programming",
+                        cleared_count,
+                        count,
                     )
                     await asyncio.sleep(_SETTLE_DELAY_SECONDS)
                     await self._run_checkin(
@@ -669,26 +668,21 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         auto_fallback=False,
                     )
                     if self.code_active:
-                        await self._notify_ha(
-                            "Guest Check-in Auto-Recovered",
-                            (
-                                "Automatic fallback programming succeeded after "
-                                "strict pre-check verification failed."
-                            ),
-                            "ownerrez_checkin_auto_recovered",
-                        )
-                        return
+                        _LOGGER.info("OwnerRez: Direct programming fallback succeeded")
+                    # The fallback run already raised any problem alert.
+                    return
 
                 self.code_active = False
                 await self._save_state()
                 self.async_update_listeners()
-                await self._notify_ha(
-                    "Guest Check-in Blocked",
+                await self._alert(
+                    f"{self._guest_label}'s Code Not Programmed",
                     (
-                        f"Could not verify old code clear on all locks "
-                        f"({cleared_count}/{count}). New guest code was not programmed."
+                        f"The old code could not be cleared from all locks ({cleared_count}/{count}), "
+                        f"so **{self.current_guest_name}**'s code was not programmed. "
+                        "Use Activate Guest Code to retry."
                     ),
-                    "ownerrez_checkin_blocked",
+                    "ownerrez_problem_checkin",
                 )
                 return
 
@@ -725,34 +719,25 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._save_state()
         self.async_update_listeners()
 
-        await self._notify_ha(
-            "Guest Check-in Active",
-            (
-                f"**{self.current_guest_name}** can now check in.\n"
-                f"Code **{self.current_lock_code}** verified on {success_count}/{count} lock(s)."
-            ),
-            "ownerrez_checkin",
+        _LOGGER.info(
+            "OwnerRez: Guest code for %s verified on %s/%s lock(s)",
+            self.current_guest_name,
+            success_count,
+            count,
         )
 
         if success_count < count:
-            await self._notify_ha(
-                "Guest Check-in Incomplete",
+            await self._alert(
+                f"{self._guest_label}'s Code Not Programmed",
                 (
-                    f"Guest code programmed on {success_count}/{count} lock(s). "
-                    "Please re-run clear/program before guest arrival."
+                    f"**{self.current_guest_name}**'s code is only on {success_count}/{count} lock(s). "
+                    "The integration retries every hour; use Activate Guest Code to retry now."
                 ),
-                "ownerrez_checkin_incomplete",
+                "ownerrez_problem_checkin",
             )
 
         if bypass_precheck and notify_override:
-            await self._notify_ha(
-                "Manual Activate Override",
-                (
-                    "Activate Now bypassed strict pre-check clear verification. "
-                    "Use lock health sensors to confirm all lock slots are updated."
-                ),
-                "ownerrez_manual_activate_override",
-            )
+            _LOGGER.info("OwnerRez: Activate Now bypassed the pre-check clear verification")
 
     async def _clear_slots_for_checkin(self, locks: list[str], slots: list[int], count: int) -> int:
         """Run one or more pre-checkin clear passes and return verified clear count."""
@@ -813,19 +798,21 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.current_booking_id = ""
             self.current_checkin = None
             self.current_checkout = None
+            self._sent_alerts.clear()  # the stay is over; post-checkout alerts start fresh
 
         await self._save_state()
         self.async_update_listeners()
 
-        await self._notify_ha(
-            "Guest Check-out Complete",
-            f"**{guest}**'s code verified cleared on {cleared_count}/{count} lock(s).",
-            "ownerrez_checkout",
+        _LOGGER.info(
+            "OwnerRez: Checkout for %s; code verified cleared on %s/%s lock(s)",
+            guest,
+            cleared_count,
+            count,
         )
 
         # Continue validating clears for a short window after checkout because
         # some locks apply slot changes slowly over Z-Wave/Zigbee meshes.
-        self.hass.async_create_task(self._post_checkout_verification())
+        self.hass.async_create_task(self._post_checkout_verification(guest))
 
         if clear_booking_state and promote_next and self.next_booking:
             promoted_booking = self.next_booking
@@ -844,29 +831,20 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ΓöÇΓöÇ Reminder notifications ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
+    # Reminders are logged only: the one routine notification is the check-in.
+
     async def _send_24h_reminder(self) -> None:
         if not self.current_guest_name:
             return
-        await self._notify_ha(
-            "Guest Checking In Tomorrow",
-            (
-                f"**{self.current_guest_name}** checks in tomorrow.\n"
-                f"Code: **{self.current_lock_code}**"
-            ),
-            "ownerrez_reminder_checkin",
-        )
+        _LOGGER.info("OwnerRez: %s checks in tomorrow", self.current_guest_name)
 
     async def _send_checkout_day_reminder(self) -> None:
         if not self.code_active or not self.current_checkout:
             return
-        t = self.current_checkout.strftime("%I:%M %p")
-        await self._notify_ha(
-            "Guest Checks Out Today",
-            (
-                f"**{self.current_guest_name}** checks out at {t}.\n"
-                "Lock codes will be disabled automatically."
-            ),
-            "ownerrez_reminder_checkout",
+        _LOGGER.info(
+            "OwnerRez: %s checks out today at %s",
+            self.current_guest_name,
+            self.current_checkout.strftime("%I:%M %p"),
         )
 
     # ΓöÇΓöÇ Lock listener / arrival handling ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
@@ -1060,7 +1038,6 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         now = dt_util.now()
         state = self.hass.states.get(entity_id)
         friendly = state.attributes.get("friendly_name", entity_id) if state else entity_id
-        notify_svc = self._cfg.get(CONF_NOTIFY_SERVICE, "")
         actor, used_guest_code = self._resolve_unlock_actor(entity_id)
         # Each slot report belongs to one unlock; don't reuse it for the next one.
         self._recent_unlock_slots.pop(entity_id, None)
@@ -1084,29 +1061,20 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:  # noqa: BLE001
             pass
 
-        # Mobile door-activity notification (every unlock)
-        if notify_svc:
-            await self._send_mobile(
-                notify_svc,
-                "Door Activity",
-                f"{actor} unlocked door\n\nTime: {now.strftime('%I:%M:%S %p')}",
-                {"tag": "door_unlock", "group": "guest_activity"},
-            )
-
-        # First-arrival notifications
+        # Unlocks are only logged (Recent Unlock Events); the guest's first
+        # unlock with their code is the one notification for the stay.
         if used_guest_code and not self.guest_arrived:
             self.guest_arrived = True
             await self._save_state()
             self.async_update_listeners()
 
-            await self._notify_ha(
-                "Guest Arrived",
+            await self._alert(
+                f"{self._guest_label} Checked In",
                 (
-                    f"**{self.current_guest_name}** unlocked {friendly}.\n\n"
-                    f"**Time:** {now.strftime('%I:%M %p')}\n"
-                    f"**Date:** {now.strftime('%A, %B %d, %Y')}"
+                    f"**{self.current_guest_name}** checked in: their code opened {friendly} "
+                    f"at {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d')}."
                 ),
-                "ownerrez_first_arrival",
+                "ownerrez_guest_checked_in",
                 mobile_data={
                     "notification_icon": "mdi:account-check",
                     "importance": "high",
@@ -1147,6 +1115,22 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._do_checkout()
 
     # ΓöÇΓöÇ Internal helpers ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+
+    async def _alert(
+        self,
+        title: str,
+        message: str,
+        alert_id: str,
+        *,
+        mobile_data: dict[str, Any] | None = None,
+    ) -> None:
+        """Notify (HA panel and phone) once per booking for this alert_id."""
+        if alert_id in self._sent_alerts:
+            _LOGGER.info("OwnerRez: %s (already notified for this booking)", title)
+            return
+        self._sent_alerts.add(alert_id)
+        await self._save_state()
+        await self._notify_ha(title, message, alert_id, mobile_data=mobile_data)
 
     async def _notify_ha(
         self,
@@ -1208,6 +1192,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.current_checkout.isoformat() if self.current_checkout else None
                 ),
                 "next_booking": self._serialize_booking(self.next_booking),
+                "sent_alerts": sorted(self._sent_alerts),
             }
         )
 
@@ -1567,26 +1552,36 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self.async_update_listeners()
 
+        _LOGGER.info(
+            "OwnerRez: Slot repair %s verified on %s/%s slot(s)",
+            "(guest code)" if repairing else "(old code clear)",
+            fixed,
+            len(targets),
+        )
+        if fixed == len(targets):
+            return  # fixed without anyone needing to act
+
         if repairing:
-            await self._notify_ha(
-                "Guest Code Repaired",
+            await self._alert(
+                f"{self._guest_label}'s Code Not Programmed",
                 (
-                    f"**{self.current_guest_name}**'s code was missing or wrong on "
-                    f"{len(targets)} lock(s). Re-programmed and verified on {fixed}/{len(targets)}."
+                    f"**{self.current_guest_name}**'s code is missing or wrong on "
+                    f"{len(targets) - fixed} lock(s) and could not be fixed automatically. "
+                    "The integration retries every hour."
                 ),
-                "ownerrez_slot_repair",
+                "ownerrez_problem_checkin",
             )
         else:
-            await self._notify_ha(
-                "Old Guest Codes Cleared",
+            await self._alert(
+                "Old Guest Code Still on Lock",
                 (
-                    f"Found old codes in {len(targets)} guest slot(s) with no guest code active. "
-                    f"Cleared and verified on {fixed}/{len(targets)}."
+                    f"An old guest code is still in {len(targets) - fixed} guest slot(s) "
+                    "and could not be cleared automatically. The integration retries every hour."
                 ),
-                "ownerrez_slot_repair",
+                "ownerrez_problem_old_code",
             )
 
-    async def _post_checkout_verification(self) -> None:
+    async def _post_checkout_verification(self, guest: str = "") -> None:
         """Retry clear operations for a short time window after checkout."""
         for _ in range(_POST_CHECKOUT_VERIFY_ATTEMPTS):
             if self.code_active:
@@ -1614,3 +1609,15 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
                 self.async_update_listeners()
             await asyncio.sleep(_POST_CHECKOUT_VERIFY_INTERVAL_SECONDS)
+
+        # Out of retries: alert only if a lock still reports holding an old code.
+        if not self.code_active and self.get_lock_programming_status()["stale"]:
+            whose = f"**{guest}**'s" if guest else "an old guest"
+            await self._alert(
+                f"{guest}'s Old Code Still on Lock" if guest else "Old Guest Code Still on Lock",
+                (
+                    f"After checkout, {whose} code is still on at least one lock and could not "
+                    "be cleared automatically. The integration retries every hour."
+                ),
+                "ownerrez_problem_old_code",
+            )

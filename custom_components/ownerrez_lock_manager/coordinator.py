@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -59,6 +61,78 @@ _LOCK_RETRY_ATTEMPTS = 3
 _POST_CHECKOUT_VERIFY_ATTEMPTS = 5
 _POST_CHECKOUT_VERIFY_INTERVAL_SECONDS = 120
 _PRECHECK_CLEAR_PASSES = 2
+_SLOT_VERIFY_TIMEOUT_SECONDS = 15
+_SLOT_VERIFY_POLL_SECONDS = 2
+_SLOT_REFRESH_TIMEOUT_SECONDS = 15
+
+# Z-Wave User Code CC "userIdStatus" values.
+_ZW_SLOT_AVAILABLE = 0
+_ZW_SLOT_ENABLED = 1
+_ZW_SLOT_DISABLED = 2
+
+_EMPTY_SLOT_STATES = frozenset({"available", "empty", "none", ""})
+_NO_TELEMETRY_STATES = frozenset({"unknown", "unavailable"})
+# The slot holds a code, but not the one expected (an old guest code, or a disabled one).
+_STALE_SLOT_STATES = frozenset({"other_code", "occupied", "disabled"})
+_NOT_PROGRAMMED_STATES = _EMPTY_SLOT_STATES | _NO_TELEMETRY_STATES | _STALE_SLOT_STATES
+
+
+@dataclass(frozen=True)
+class _ZwaveLockApi:
+    """Z-Wave JS helpers for reading lock user code slots."""
+
+    get_node: Callable[[HomeAssistant, str], Any]
+    get_code_slot_value: Callable[[Any, int, str], Any]
+    get_usercode_from_node: Callable[[Any, int], Awaitable[Any]]
+    status_property: str
+    code_property: str
+
+
+_zwave_lock_api_cache: _ZwaveLockApi | None = None
+
+
+def _zwave_lock_api() -> _ZwaveLockApi | None:
+    """Return the Z-Wave JS lock helpers, or None when Z-Wave JS is not installed."""
+    global _zwave_lock_api_cache  # noqa: PLW0603
+    if _zwave_lock_api_cache is None:
+        try:
+            from homeassistant.components.zwave_js.helpers import (  # noqa: PLC0415
+                async_get_node_from_entity_id,
+            )
+            from zwave_js_server.const.command_class.lock import (  # noqa: PLC0415
+                LOCK_USERCODE_PROPERTY,
+                LOCK_USERCODE_STATUS_PROPERTY,
+            )
+            from zwave_js_server.util.lock import (  # noqa: PLC0415
+                get_code_slot_value,
+                get_usercode_from_node,
+            )
+        except ImportError:
+            return None
+        _zwave_lock_api_cache = _ZwaveLockApi(
+            get_node=async_get_node_from_entity_id,
+            get_code_slot_value=get_code_slot_value,
+            get_usercode_from_node=get_usercode_from_node,
+            status_property=LOCK_USERCODE_STATUS_PROPERTY,
+            code_property=LOCK_USERCODE_PROPERTY,
+        )
+    return _zwave_lock_api_cache
+
+
+def _usercode_text(raw: Any) -> str | None:
+    """Return a readable user code, or None when the lock hides or omits it."""
+    if isinstance(raw, dict) and raw.get("type") == "Buffer":
+        try:
+            raw = bytes(raw.get("data") or []).decode("ascii")
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().strip("\x00")
+    # Many locks report masked codes ("****") or zeros instead of the digits.
+    if not text or set(text) <= {"*", "0"}:
+        return None
+    return text
 
 
 class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -86,6 +160,8 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._lock_device_ids: dict[str, str] = {}
         self._recent_unlock_slots: dict[str, dict[str, Any]] = {}
         self._recent_slot_states: dict[str, dict[int, dict[str, Any]]] = {}
+        # Serializes lock writes so check-in, checkout and repairs never interleave.
+        self._lock_ops = asyncio.Lock()
 
         # ΓöÇΓöÇ Scheduled-callback cancellers ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
         self._cancel_checkin: Any = None
@@ -137,6 +213,13 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._register_lock_listener()
 
+        # Timers are not persisted: re-arm them for the stored stay so a restart
+        # cannot skip the scheduled checkout clear.
+        if self.current_checkin and self.current_checkout:
+            self._schedule_lock_events(
+                {"checkin_dt": self.current_checkin, "checkout_dt": self.current_checkout}
+            )
+
     async def async_shutdown(self) -> None:
         """Cancel every scheduled callback."""
         for attr in (
@@ -187,6 +270,15 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         bookings: list[dict] = raw.get("items", [])
         current_booking, next_booking = self._select_bookings(bookings)
 
+        # Stored booking no longer listed as active → confirm whether it was canceled.
+        if self.current_booking_id and not any(
+            str(b.get("id", "")) == self.current_booking_id and b.get("status") == "active"
+            for b in bookings
+        ):
+            status = await self._fetch_booking_status(session, auth, self.current_booking_id)
+            if status is not None and status != "active":
+                await self._handle_cancelled_booking(status)
+
         # Never switch to a future booking while the current stored stay window
         # has not reached checkout yet.
         now_local = dt_util.now()
@@ -210,6 +302,20 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # New booking detected ΓåÆ update state and schedule lock events
         if current_booking and not self._same_booking(current_booking):
+            if self.code_active and (
+                current_booking["id"] != self.current_booking_id
+                or current_booking["door_code"] != self.current_lock_code
+            ):
+                # The previous code is still on the locks (e.g. the checkout timer
+                # was lost to a restart). Clear it first; otherwise code_active
+                # stays True and the new code is never programmed.
+                _LOGGER.warning(
+                    "OwnerRez: Code for booking %s is still active while switching to "
+                    "booking %s; clearing locks first",
+                    self.current_booking_id,
+                    current_booking["id"],
+                )
+                await self._do_checkout(clear_booking_state=False, promote_next=False)
             await self._sync_booking(current_booking)
         self.next_booking = next_booking
         await self._save_state()
@@ -217,12 +323,75 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Startup / post-checkout recovery check
         await self._check_current_state()
 
+        # Repair guest slots that Z-Wave JS reports hold the wrong code. Runs in
+        # the background so slow lock writes never delay startup or refresh.
+        self._entry.async_create_background_task(
+            self.hass, self._reconcile_guest_slots(), f"{DOMAIN}_reconcile_slots"
+        )
+
         return {
             "bookings": bookings,
             "next_booking": self._display_next_booking(current_booking, next_booking),
         }
 
     # ΓöÇΓöÇ Booking processing ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
+
+    async def _fetch_booking_status(
+        self, session: aiohttp.ClientSession, auth: aiohttp.BasicAuth, booking_id: str
+    ) -> str | None:
+        """Return a booking's OwnerRez status, 'not_found' on 404, or None if unknown."""
+        try:
+            async with session.get(
+                f"{API_BASE}/bookings/{booking_id}",
+                auth=auth,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status == 404:
+                    return "not_found"
+                if resp.status != 200:
+                    _LOGGER.warning(
+                        "OwnerRez: Could not verify booking %s status (HTTP %s)",
+                        booking_id,
+                        resp.status,
+                    )
+                    return None
+                data = await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("OwnerRez: Could not verify booking %s status: %s", booking_id, err)
+            return None
+        return str(data.get("status") or "") or None
+
+    async def _handle_cancelled_booking(self, status: str) -> None:
+        """Drop a stored booking that OwnerRez reports as canceled/removed."""
+        guest = self.current_guest_name or "Guest"
+        booking_id = self.current_booking_id
+        _LOGGER.warning(
+            "OwnerRez: Booking %s (%s) is now '%s'; removing it and its lock code",
+            booking_id,
+            guest,
+            status,
+        )
+        self._cancel_timers()
+
+        if self.code_active:
+            # Code is on the locks: clear it (this also resets booking state).
+            await self._do_checkout(clear_booking_state=True, promote_next=False)
+        else:
+            self.guest_arrived = False
+            self.current_guest_name = ""
+            self.current_lock_code = ""
+            self.current_booking_id = ""
+            self.current_checkin = None
+            self.current_checkout = None
+            await self._save_state()
+            self.async_update_listeners()
+
+        await self._notify_ha(
+            "OwnerRez Booking Canceled",
+            f"Booking **{booking_id}** for **{guest}** is now '{status}' in OwnerRez. "
+            "It was removed and its lock code will not be programmed.",
+            "ownerrez_booking_canceled",
+        )
 
     def _normalize_booking(self, b: dict[str, Any]) -> dict[str, Any] | None:
         """Return normalized booking data or None when the booking is unusable."""
@@ -439,9 +608,10 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Past checkout ΓåÆ clear if still marked active
         if now >= self.current_checkout:
-            if self.code_active:
-                _LOGGER.info("OwnerRez: Checkout has passed; clearing locks")
-                await self._do_checkout()
+            # Clear even when code_active is False: a failed or partial check-in
+            # can still leave the guest code on some locks.
+            _LOGGER.info("OwnerRez: Checkout has passed; clearing locks")
+            await self._do_checkout()
             return
 
         # Within active window ΓåÆ program if not already active
@@ -452,7 +622,12 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ΓöÇΓöÇ Lock operations ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
-    async def _do_checkin(
+    async def _do_checkin(self, **kwargs: Any) -> None:
+        """Program the guest code, never overlapping another lock operation."""
+        async with self._lock_ops:
+            await self._run_checkin(**kwargs)
+
+    async def _run_checkin(
         self,
         *,
         bypass_precheck: bool = False,
@@ -484,7 +659,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "ownerrez_checkin_retrying",
                     )
                     await asyncio.sleep(_SETTLE_DELAY_SECONDS)
-                    await self._do_checkin(
+                    await self._run_checkin(
                         bypass_precheck=True,
                         allow_partial_activation=False,
                         notify_override=False,
@@ -596,7 +771,12 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return cleared_count
 
-    async def _do_checkout(self, *, clear_booking_state: bool = True, promote_next: bool = True) -> None:
+    async def _do_checkout(self, **kwargs: Any) -> None:
+        """Clear the guest code, never overlapping another lock operation."""
+        async with self._lock_ops:
+            await self._run_checkout(**kwargs)
+
+    async def _run_checkout(self, *, clear_booking_state: bool = True, promote_next: bool = True) -> None:
         """Clear guest code from all configured locks."""
         locks = self.lock_entities
         slots = self.code_slots
@@ -748,7 +928,10 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "seen_at": dt_util.now(),
                     }
 
-                if any(word in label for word in ("code", "usercode", "user code", "slot")):
+                # Skip failures such as "New user code not added due to duplicate code".
+                if any(word in label for word in ("code", "usercode", "user code", "slot")) and not any(
+                    word in label for word in ("duplicate", "not added", "not deleted")
+                ):
                     if any(word in label for word in ("clear", "delete", "remove")):
                         self._set_recent_slot_state(entity_id, slot, "available")
                     elif any(word in label for word in ("set", "program", "add", "write")):
@@ -759,23 +942,28 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
 
     def _set_recent_slot_state(self, entity_id: str, slot: int, state: str) -> None:
-        """Cache most recent known slot state for Z-Wave-first health reporting."""
+        """Remember the last slot state this integration wrote or was notified of.
+
+        Only used when Z-Wave JS has no user code data for the slot.
+        """
         self._recent_slot_states.setdefault(entity_id, {})[slot] = {
             "state": state,
             "seen_at": dt_util.now(),
         }
 
-    def _recent_slot_state(
-        self,
-        entity_id: str,
-        slot: int,
-        max_age: timedelta = timedelta(seconds=600),
-    ) -> str | None:
-        """Return a fresh cached slot state when available."""
+    def _forget_slot_state(self, entity_id: str, slot: int) -> None:
+        """Drop the remembered slot state before a new write to that slot."""
+        self._recent_slot_states.get(entity_id, {}).pop(slot, None)
+
+    def _recent_slot_state(self, entity_id: str, slot: int) -> str | None:
+        """Return the last remembered slot state.
+
+        It stays valid until the next write to the slot. It used to expire after
+        10 minutes, which made an active code read as "unknown" for the rest of
+        the stay.
+        """
         cached = self._recent_slot_states.get(entity_id, {}).get(slot)
         if not cached:
-            return None
-        if (dt_util.now() - cached["seen_at"]) > max_age:
             return None
         value = str(cached.get("state") or "").strip().lower()
         return value or None
@@ -985,16 +1173,27 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
         )
 
-    def _slot_state(self, entity_id: str, slot: int) -> str:
-        """Return the raw slot status string for a lock slot."""
+    def _slot_reading(
+        self, entity_id: str, slot: int, expected_code: str | None = None
+    ) -> tuple[str, str]:
+        """Return (slot state, source) for a lock slot.
+
+        Sources, best first: live Z-Wave JS user code data ("zwave_js"), the last
+        write or notification this integration saw ("cache"), then lock entity
+        attributes ("attribute"). Returns ("unknown", "none") with no data.
+        """
+        live = self._zwave_slot_state(entity_id, slot, expected_code)
+        if live is not None:
+            return live, "zwave_js"
+
         if self.service_type == LOCK_SERVICE_ZWAVE:
             cached = self._recent_slot_state(entity_id, slot)
             if cached:
-                return cached
+                return cached, "cache"
 
         state = self.hass.states.get(entity_id)
         if not state:
-            return "unknown"
+            return "unknown", "none"
         attrs = state.attributes
 
         for key in (
@@ -1005,24 +1204,102 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             raw = attrs.get(key)
             if raw is not None:
-                return str(raw).strip().lower()
+                return str(raw).strip().lower(), "attribute"
 
         slot_map = attrs.get("code_slots") or attrs.get("usercode_slots")
         if isinstance(slot_map, dict):
             raw = slot_map.get(str(slot))
             if raw is not None:
-                return str(raw).strip().lower()
+                return str(raw).strip().lower(), "attribute"
 
-        return "unknown"
+        return "unknown", "none"
+
+    def _slot_state(self, entity_id: str, slot: int, expected_code: str | None = None) -> str:
+        """Return the slot status string for a lock slot."""
+        return self._slot_reading(entity_id, slot, expected_code)[0]
+
+    def _zwave_slot_state(
+        self, entity_id: str, slot: int, expected_code: str | None
+    ) -> str | None:
+        """Read a slot from Z-Wave JS's user code values; None when unavailable.
+
+        Z-Wave JS re-reads a slot from the lock after every write, so this is
+        what the lock actually holds. Returns "available", "disabled",
+        "programmed" (holds expected_code), "other_code" (holds a different
+        code) or "occupied" (holds a code while none is expected).
+        """
+        api = _zwave_lock_api()
+        if api is None:
+            return None
+        try:
+            node = api.get_node(self.hass, entity_id)
+            status = api.get_code_slot_value(node, slot, api.status_property).value
+            raw_code = api.get_code_slot_value(node, slot, api.code_property).value
+        except Exception:  # noqa: BLE001 - not a Z-Wave JS lock, node not ready, or no such slot
+            return None
+
+        code = _usercode_text(raw_code)
+        if status == _ZW_SLOT_AVAILABLE:
+            return "available"
+        if status == _ZW_SLOT_DISABLED:
+            # A disabled slot without a code is effectively empty.
+            return "disabled" if code else "available"
+        if status != _ZW_SLOT_ENABLED:
+            return None
+        if not expected_code:
+            return "occupied"
+        if code is None:
+            # The lock hides its codes: trust the enabled status.
+            return "programmed"
+        return "programmed" if code == expected_code.strip() else "other_code"
+
+    async def _refresh_zwave_slot(self, entity_id: str, slot: int) -> bool:
+        """Ask the lock for a slot's current code. Returns False if that fails."""
+        api = _zwave_lock_api()
+        if api is None:
+            return False
+        try:
+            node = api.get_node(self.hass, entity_id)
+            async with asyncio.timeout(_SLOT_REFRESH_TIMEOUT_SECONDS):
+                await api.get_usercode_from_node(node, slot)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("OwnerRez: Could not read %s slot %s from the lock: %s", entity_id, slot, err)
+            return False
+        return True
+
+    async def _await_slot(
+        self,
+        entity_id: str,
+        slot: int,
+        check: Callable[[], bool],
+        expected_code: str | None = None,
+    ) -> bool:
+        """Wait for a slot to reach the wanted state after a write.
+
+        Returns False at once when the lock exposes no slot data to wait for.
+        """
+        if check():
+            return True
+        if self._slot_state(entity_id, slot, expected_code) in _NO_TELEMETRY_STATES:
+            return False
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _SLOT_VERIFY_TIMEOUT_SECONDS
+        while loop.time() < deadline:
+            await asyncio.sleep(_SLOT_VERIFY_POLL_SECONDS)
+            if check():
+                return True
+
+        # Still not there: read the slot from the lock directly before giving up.
+        return await self._refresh_zwave_slot(entity_id, slot) and check()
 
     def _slot_is_cleared(self, entity_id: str, slot: int) -> bool:
         """Return True when a lock slot appears empty/available."""
-        return self._slot_state(entity_id, slot) in {"available", "empty", "none", ""}
+        return self._slot_state(entity_id, slot) in _EMPTY_SLOT_STATES
 
-    def _slot_is_programmed(self, entity_id: str, slot: int) -> bool:
-        """Return True when a lock slot appears occupied/programmed."""
-        slot_state = self._slot_state(entity_id, slot)
-        return slot_state not in {"available", "empty", "none", "", "unknown", "unavailable"}
+    def _slot_is_programmed(self, entity_id: str, slot: int, code: str | None = None) -> bool:
+        """Return True when a lock slot holds the guest code (or, without code, any code)."""
+        return self._slot_state(entity_id, slot, code) not in _NOT_PROGRAMMED_STATES
 
     async def _program_lock_slot(
         self,
@@ -1034,6 +1311,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> bool:
         """Program a lock slot with retries and post-write verification."""
         for attempt in range(1, _LOCK_RETRY_ATTEMPTS + 1):
+            self._forget_slot_state(entity_id, slot)
             if self.service_type == LOCK_SERVICE_ZWAVE:
                 await self.hass.services.async_call(
                     "zwave_js",
@@ -1064,36 +1342,38 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
 
             await asyncio.sleep(_PROGRAM_VERIFY_DELAY_SECONDS)
-            if self._slot_is_programmed(entity_id, slot):
+            if await self._await_slot(
+                entity_id,
+                slot,
+                lambda: self._slot_is_programmed(entity_id, slot, code),
+                code,
+            ):
                 self._set_recent_slot_state(entity_id, slot, "programmed")
                 return True
 
-            if allow_unverified and self.service_type == LOCK_SERVICE_ZWAVE and self._slot_state(
-                entity_id, slot
-            ) in {"unknown", "unavailable"}:
-                _LOGGER.warning(
-                    "OwnerRez: Accepting unverified program result for %s slot %s "
-                    "during manual activate (slot telemetry unavailable)",
-                    entity_id,
-                    slot,
-                )
-                self._set_recent_slot_state(entity_id, slot, "programmed")
-                return True
+            slot_state = self._slot_state(entity_id, slot, code)
+            if slot_state in _NO_TELEMETRY_STATES:
+                if allow_unverified and self.service_type == LOCK_SERVICE_ZWAVE:
+                    _LOGGER.warning(
+                        "OwnerRez: Accepting unverified program result for %s slot %s "
+                        "(Z-Wave JS has no user code data for this slot)",
+                        entity_id,
+                        slot,
+                    )
+                    self._set_recent_slot_state(entity_id, slot, "programmed")
+                    return True
 
-            # Generic lock integrations may not expose per-slot attributes.
-            if self.service_type == LOCK_SERVICE_LOCK and self._slot_state(entity_id, slot) in {
-                "unknown",
-                "unavailable",
-            }:
-                return True
+                # Generic lock integrations may not expose per-slot attributes.
+                if self.service_type == LOCK_SERVICE_LOCK:
+                    return True
 
-            _LOGGER.debug(
+            _LOGGER.warning(
                 "OwnerRez: Program verify failed for %s slot %s on attempt %s/%s (state=%s)",
                 entity_id,
                 slot,
                 attempt,
                 _LOCK_RETRY_ATTEMPTS,
-                self._slot_state(entity_id, slot),
+                slot_state,
             )
 
         return False
@@ -1101,6 +1381,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _clear_lock_slot(self, entity_id: str, slot: int) -> bool:
         """Clear a lock slot with retries and post-write verification."""
         for attempt in range(1, _LOCK_RETRY_ATTEMPTS + 1):
+            self._forget_slot_state(entity_id, slot)
             if self.service_type == LOCK_SERVICE_ZWAVE:
                 await self.hass.services.async_call(
                     "zwave_js",
@@ -1117,15 +1398,15 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
 
             await asyncio.sleep(_SETTLE_DELAY_SECONDS)
-            if self._slot_is_cleared(entity_id, slot):
+            if await self._await_slot(
+                entity_id, slot, lambda: self._slot_is_cleared(entity_id, slot)
+            ):
                 self._set_recent_slot_state(entity_id, slot, "available")
                 return True
 
+            slot_state = self._slot_state(entity_id, slot)
             # Generic lock integrations may not expose per-slot attributes.
-            if self.service_type == LOCK_SERVICE_LOCK and self._slot_state(entity_id, slot) in {
-                "unknown",
-                "unavailable",
-            }:
+            if self.service_type == LOCK_SERVICE_LOCK and slot_state in _NO_TELEMETRY_STATES:
                 return True
 
             _LOGGER.debug(
@@ -1134,7 +1415,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 slot,
                 attempt,
                 _LOCK_RETRY_ATTEMPTS,
-                self._slot_state(entity_id, slot),
+                slot_state,
             )
 
         return False
@@ -1144,30 +1425,36 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         locks = self.lock_entities
         slots = self.code_slots
         count = min(len(locks), len(slots))
+        expected_code = self.current_lock_code if self.code_active else None
 
         details: list[dict[str, Any]] = []
         programmed = 0
         cleared = 0
+        stale = 0
         unknown = 0
 
         for idx in range(count):
             entity_id = locks[idx]
             slot = slots[idx]
-            slot_state = self._slot_state(entity_id, slot)
+            slot_state, source = self._slot_reading(entity_id, slot, expected_code)
 
-            status = "unknown"
-            if self._slot_is_programmed(entity_id, slot):
+            if slot_state not in _NOT_PROGRAMMED_STATES:
                 status = "programmed"
                 programmed += 1
-            elif self._slot_is_cleared(entity_id, slot):
+            elif slot_state in _EMPTY_SLOT_STATES:
                 status = "cleared"
                 cleared += 1
+            elif slot_state in _STALE_SLOT_STATES:
+                # The slot holds an old or disabled code, not the current guest code.
+                status = "stale_code"
+                stale += 1
             elif not self.code_active:
                 # If no guest code is active and slot telemetry is missing,
                 # present idle slots as cleared rather than unknown.
                 status = "cleared"
                 cleared += 1
             else:
+                status = "unknown"
                 unknown += 1
 
             details.append(
@@ -1176,6 +1463,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "slot": slot,
                     "status": status,
                     "raw_slot_state": slot_state,
+                    "source": source,
                 }
             )
 
@@ -1183,9 +1471,82 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "total": count,
             "programmed": programmed,
             "cleared": cleared,
+            "stale": stale,
             "unknown": unknown,
             "details": details,
         }
+
+    async def _reconcile_guest_slots(self) -> None:
+        """Repair guest slots that Z-Wave JS reports hold the wrong code.
+
+        With a code active, re-programs slots that are empty or hold another
+        code. With no code active, clears slots that still hold an old code.
+        Acts only on live Z-Wave JS slot data, never on guesses.
+        """
+        if self._lock_ops.locked():
+            return  # another lock operation is running; check again next refresh
+
+        async with self._lock_ops:
+            repairing = self.code_active
+            if repairing and not self.current_lock_code:
+                return
+
+            details = self.get_lock_programming_status()["details"]
+            if repairing:
+                targets = [
+                    lock
+                    for lock in details
+                    if lock["source"] == "zwave_js" and lock["status"] != "programmed"
+                ]
+            else:
+                targets = [
+                    lock
+                    for lock in details
+                    if lock["source"] == "zwave_js" and lock["status"] == "stale_code"
+                ]
+            if not targets:
+                return
+
+            fixed = 0
+            for lock in targets:
+                entity_id, slot = lock["entity_id"], int(lock["slot"])
+                _LOGGER.warning(
+                    "OwnerRez: %s slot %s is %s; %s",
+                    entity_id,
+                    slot,
+                    lock["raw_slot_state"],
+                    "programming the guest code" if repairing else "clearing the old code",
+                )
+                try:
+                    if repairing:
+                        ok = await self._program_lock_slot(entity_id, slot, self.current_lock_code)
+                    else:
+                        ok = await self._clear_lock_slot(entity_id, slot)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.error("OwnerRez: Slot repair failed for %s slot %s: %s", entity_id, slot, err)
+                    ok = False
+                fixed += int(ok)
+
+        self.async_update_listeners()
+
+        if repairing:
+            await self._notify_ha(
+                "Guest Code Repaired",
+                (
+                    f"**{self.current_guest_name}**'s code was missing or wrong on "
+                    f"{len(targets)} lock(s). Re-programmed and verified on {fixed}/{len(targets)}."
+                ),
+                "ownerrez_slot_repair",
+            )
+        else:
+            await self._notify_ha(
+                "Old Guest Codes Cleared",
+                (
+                    f"Found old codes in {len(targets)} guest slot(s) with no guest code active. "
+                    f"Cleared and verified on {fixed}/{len(targets)}."
+                ),
+                "ownerrez_slot_repair",
+            )
 
     async def _post_checkout_verification(self) -> None:
         """Retry clear operations for a short time window after checkout."""
@@ -1193,13 +1554,25 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.code_active:
                 return
 
-            status = self.get_lock_programming_status()
-            if status["total"] == 0 or status["cleared"] == status["total"]:
-                return
+            if not self._lock_ops.locked():
+                async with self._lock_ops:
+                    if self.code_active:
+                        return
+                    status = self.get_lock_programming_status()
+                    if status["total"] == 0 or status["cleared"] == status["total"]:
+                        return
 
-            for lock in status["details"]:
-                if lock["status"] != "cleared":
-                    await self._clear_lock_slot(lock["entity_id"], int(lock["slot"]))
+                    for lock in status["details"]:
+                        if lock["status"] != "cleared":
+                            try:
+                                await self._clear_lock_slot(lock["entity_id"], int(lock["slot"]))
+                            except Exception as err:  # noqa: BLE001
+                                _LOGGER.error(
+                                    "OwnerRez: Post-checkout clear failed for %s slot %s: %s",
+                                    lock["entity_id"],
+                                    lock["slot"],
+                                    err,
+                                )
 
-            self.async_update_listeners()
+                self.async_update_listeners()
             await asyncio.sleep(_POST_CHECKOUT_VERIFY_INTERVAL_SECONDS)

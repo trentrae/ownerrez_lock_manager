@@ -182,6 +182,7 @@ class OwnerRezLocksProgrammedSensor(_OwnerRezSensor):
             "locks": self.coordinator.lock_entities,
             "total_locks": status.get("total", 0),
             "cleared_locks": status.get("cleared", 0),
+            "stale_locks": status.get("stale", 0),
             "unknown_locks": status.get("unknown", 0),
             "code_active": self.coordinator.code_active,
         }
@@ -217,7 +218,8 @@ class OwnerRezLockProgrammingStatusSensor(_OwnerRezSensor):
         details = status.get("details", [])
 
         per_lock = [
-            f"{item['entity_id']} (slot {item['slot']}): {item['status']} [{item['raw_slot_state']}]"
+            f"{item['entity_id']} (slot {item['slot']}): {item['status']} "
+            f"[{item['raw_slot_state']} via {item.get('source', 'none')}]"
             for item in details
         ]
 
@@ -226,6 +228,7 @@ class OwnerRezLockProgrammingStatusSensor(_OwnerRezSensor):
             "total_locks": status.get("total", 0),
             "programmed_locks": status.get("programmed", 0),
             "cleared_locks": status.get("cleared", 0),
+            "stale_locks": status.get("stale", 0),
             "unknown_locks": status.get("unknown", 0),
             "details": details,
             "per_lock_status": per_lock,

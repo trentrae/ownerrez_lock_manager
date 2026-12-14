@@ -1,6 +1,6 @@
 # OwnerRez Lock Manager for Home Assistant
 
-**Version:** 2.0.14  
+**Version:** 2.0.15  
 [![HACS][hacs-badge]][hacs-url]
 
 Automatically manage smart lock codes for your vacation rental property by syncing booking data from OwnerRez. Lock codes are programmed a configurable number of minutes before guest check-in and automatically removed at checkout — all configured through the Home Assistant UI with no YAML editing required.
@@ -295,6 +295,10 @@ cards:
         entity: sensor.ownerrez_lock_programming_status
         attribute: unknown_locks
         name: Unknown
+      - type: attribute
+        entity: sensor.ownerrez_lock_programming_status
+        attribute: stale_locks
+        name: Old / Wrong Codes
 
   - type: markdown
     title: Per-Lock Status
@@ -420,6 +424,15 @@ If you previously used `ownerrez_lock_manager.yaml` in your `/config/packages/` 
 ---
 
 ## Changelog
+
+### v2.0.15
+- Lock programming health now reads real slot contents from Z-Wave JS, so active codes no longer drop to "unknown" 10 minutes after programming and a slot only counts as programmed when it holds the current guest code
+- Added `stale_locks` (old or wrong codes in guest slots) to the lock programming sensors and the health card example
+- Added automatic slot repair on each refresh: re-programs guest slots that are empty or hold a different code while a code is active, and clears old codes from guest slots when none is active
+- Fixed old guest codes staying on the locks when a new booking was picked up before checkout cleared the previous code (for example after a restart); the old code is now cleared first and the new code is programmed on schedule
+- Check-in and checkout timers are now restored after a Home Assistant restart, and a passed checkout always clears the guest slots
+- Programming and clearing now wait for the lock to confirm the change instead of accepting unverified results whenever slot data exists
+- Canceled or removed OwnerRez bookings are now detected; their stored booking is dropped and any active code is cleared
 
 ### v2.0.14
 - Fixed integration failing to load on Home Assistant 2025.5+ ("Unable to import component") by replacing the removed `async_track_state_change` helper with `async_track_state_change_event`

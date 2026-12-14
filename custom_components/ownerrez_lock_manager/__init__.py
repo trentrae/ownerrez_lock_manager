@@ -2,18 +2,49 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
+from homeassistant.components import frontend, websocket_api
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 
-from .const import DOMAIN, PLATFORMS, SERVICE_ACTIVATE_EARLY, SERVICE_CLEAR_CODE, SERVICE_REFRESH
+from .const import (
+    DOMAIN,
+    PLATFORMS,
+    SERVICE_ACTIVATE_EARLY,
+    SERVICE_CLEAR_CODE,
+    SERVICE_REFRESH,
+    VERSION,
+)
 from .coordinator import OwnerRezCoordinator
+from .dashboard import ws_dashboard
 
 _LOGGER = logging.getLogger(__name__)
+
+_FRONTEND_URL = f"/{DOMAIN}/ownerrez-dashboard.js"
+_FRONTEND_FILE = Path(__file__).parent / "frontend" / "ownerrez-dashboard.js"
+_FRONTEND_REGISTERED = f"{DOMAIN}_frontend_registered"
+
+
+async def _async_register_frontend(hass: HomeAssistant) -> None:
+    """Serve and auto-load the dashboard strategy. Once per Home Assistant run."""
+    if hass.data.get(_FRONTEND_REGISTERED):
+        return
+    hass.data[_FRONTEND_REGISTERED] = True
+
+    await hass.http.async_register_static_paths(
+        [StaticPathConfig(_FRONTEND_URL, str(_FRONTEND_FILE), cache_headers=False)]
+    )
+    # The version query makes browsers fetch the new file after an update.
+    frontend.add_extra_js_url(hass, f"{_FRONTEND_URL}?v={VERSION}")
+    websocket_api.async_register_command(hass, ws_dashboard)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up OwnerRez Lock Manager from a config entry."""
+    await _async_register_frontend(hass)
+
     coordinator = OwnerRezCoordinator(hass, entry)
     await coordinator.async_setup()
     await coordinator.async_config_entry_first_refresh()

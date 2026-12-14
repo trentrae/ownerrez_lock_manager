@@ -60,6 +60,9 @@ _PROGRAM_VERIFY_DELAY_SECONDS = 5
 _LOCK_RETRY_ATTEMPTS = 3
 _POST_CHECKOUT_VERIFY_ATTEMPTS = 5
 _POST_CHECKOUT_VERIFY_INTERVAL_SECONDS = 120
+_UNLOCK_SLOT_WAIT_SECONDS = 5
+_UNLOCK_SLOT_POLL_SECONDS = 0.2
+_UNLOCK_SLOT_MAX_AGE = timedelta(seconds=15)
 _PRECHECK_CLEAR_PASSES = 2
 _SLOT_VERIFY_TIMEOUT_SECONDS = 15
 _SLOT_VERIFY_POLL_SECONDS = 2
@@ -1006,7 +1009,7 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if raw_slot in (None, ""):
             recent = self._recent_unlock_slots.get(entity_id)
-            if recent and (dt_util.now() - recent["seen_at"]) <= timedelta(seconds=15):
+            if recent and (dt_util.now() - recent["seen_at"]) <= _UNLOCK_SLOT_MAX_AGE:
                 raw_slot = recent["slot"]
 
         slot: int | None = None
@@ -1029,16 +1032,38 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "Unknown user", False
         return self.current_guest_name or "Unknown user", bool(self.current_guest_name)
 
+    async def _wait_for_unlock_slot(self, entity_id: str) -> None:
+        """Wait briefly for the Z-Wave notification that names the unlocking slot.
+
+        Z-Wave JS updates the lock state from an Access Control notification
+        before it emits that notification, so the unlock reaches us first.
+        Unlocks that report no slot (thumb turn, key) just wait out the timeout.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _UNLOCK_SLOT_WAIT_SECONDS
+        while True:
+            recent = self._recent_unlock_slots.get(entity_id)
+            if recent and dt_util.now() - recent["seen_at"] <= _UNLOCK_SLOT_MAX_AGE:
+                return
+            if loop.time() >= deadline:
+                return
+            await asyncio.sleep(_UNLOCK_SLOT_POLL_SECONDS)
+
     async def _handle_arrival(self, entity_id: str) -> None:
         """Process a guest door-unlock event."""
         if entity_id not in self.lock_entities:
             return
+
+        if self.service_type == LOCK_SERVICE_ZWAVE:
+            await self._wait_for_unlock_slot(entity_id)
 
         now = dt_util.now()
         state = self.hass.states.get(entity_id)
         friendly = state.attributes.get("friendly_name", entity_id) if state else entity_id
         notify_svc = self._cfg.get(CONF_NOTIFY_SERVICE, "")
         actor, used_guest_code = self._resolve_unlock_actor(entity_id)
+        # Each slot report belongs to one unlock; don't reuse it for the next one.
+        self._recent_unlock_slots.pop(entity_id, None)
         activity_message = (
             f"{actor} unlocked door using the OwnerRez guest slot"
             if used_guest_code
@@ -1082,24 +1107,12 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     f"**Date:** {now.strftime('%A, %B %d, %Y')}"
                 ),
                 "ownerrez_first_arrival",
+                mobile_data={
+                    "notification_icon": "mdi:account-check",
+                    "importance": "high",
+                    "push": {"interruption-level": "time-sensitive"},
+                },
             )
-
-            if notify_svc:
-                await self._send_mobile(
-                    notify_svc,
-                    f"{self.current_guest_name} Arrived",
-                    (
-                        f"Unlocked {friendly}\n\n"
-                        f"Time: {now.strftime('%I:%M:%S %p')}\n"
-                        f"Date: {now.strftime('%A, %B %d, %Y')}"
-                    ),
-                    {
-                        "notification_icon": "mdi:account-check",
-                        "tag": "guest_first_arrival",
-                        "group": "ownerrez",
-                        "importance": "high",
-                    },
-                )
 
     # ΓöÇΓöÇ Manual actions (called by buttons / services) ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
@@ -1135,24 +1148,49 @@ class OwnerRezCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ΓöÇΓöÇ Internal helpers ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
-    async def _notify_ha(self, title: str, message: str, notification_id: str) -> None:
-        """Create a persistent notification in Home Assistant."""
+    async def _notify_ha(
+        self,
+        title: str,
+        message: str,
+        notification_id: str,
+        *,
+        mobile_data: dict[str, Any] | None = None,
+    ) -> None:
+        """Show an alert in HA's notification panel and on the phone, if one is set."""
         await self.hass.services.async_call(
             "persistent_notification",
             "create",
             {"title": title, "message": message, "notification_id": notification_id},
         )
 
-    async def _send_mobile(self, service: str, title: str, message: str, data: dict) -> None:
-        """Send a mobile push notification via the configured notify service."""
+        target = self._cfg.get(CONF_NOTIFY_SERVICE, "")
+        if target:
+            # The tag makes a repeat alert replace the previous one on the phone.
+            data = {"tag": notification_id, "group": "ownerrez", **(mobile_data or {})}
+            await self._send_mobile(target, title, message.replace("**", ""), data)
+
+    async def _send_mobile(self, target: str, title: str, message: str, data: dict) -> None:
+        """Send a push notification to a notify service or notify entity."""
+        domain, _, name = target.partition(".")
         try:
-            domain, name = service.split(".", 1)
-            await self.hass.services.async_call(
-                domain, name,
-                {"title": title, "message": message, "data": data},
-            )
+            if domain != "notify" or not name:
+                raise ValueError("expected notify.<name>")
+            if self.hass.services.has_service("notify", name):
+                # Legacy notify services, including mobile app phones.
+                await self.hass.services.async_call(
+                    "notify", name, {"title": title, "message": message, "data": data}
+                )
+            elif self.hass.states.get(target) is not None:
+                # Notify entities take a title and message only.
+                await self.hass.services.async_call(
+                    "notify",
+                    "send_message",
+                    {"entity_id": target, "title": title, "message": message},
+                )
+            else:
+                raise ValueError("no notify service or entity with that name")
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("OwnerRez: Mobile notification failed (%s): %s", service, err)
+            _LOGGER.warning("OwnerRez: Mobile notification failed (%s): %s", target, err)
 
     async def _save_state(self) -> None:
         """Persist coordinator state to HA storage so it survives restarts."""

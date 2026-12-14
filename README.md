@@ -1,6 +1,6 @@
 # OwnerRez Lock Manager for Home Assistant
 
-**Version:** 2.0.15  
+**Version:** 2.0.16  
 [![HACS][hacs-badge]][hacs-url]
 
 Automatically manage smart lock codes for your vacation rental property by syncing booking data from OwnerRez. Lock codes are programmed a configurable number of minutes before guest check-in and automatically removed at checkout — all configured through the Home Assistant UI with no YAML editing required.
@@ -96,7 +96,7 @@ All settings are entered through the UI. No `secrets.yaml` or package YAML files
 | **Lock Entities** | Select your lock entities from Home Assistant | `lock.front_door, lock.back_door` |
 | **Code Slots** | Code slot number for each lock (same order) | `5,5` |
 | **Primary Lock** | Select the main lock used for arrival detection | `lock.front_door` |
-| **Mobile Notify Target** | Optional notify target selected from Home Assistant | `notify.mobile_app_iphone` |
+| **Mobile Notify Target** | Optional phone or notify target (pick from the list or type one). Every alert is sent here as well as to HA notifications | `notify.mobile_app_iphone` |
 | **Lock Service Type** | `zwave_js` (default) or `lock` | `zwave_js` |
 | **Check-in Buffer Minutes** | Minutes before check-in to activate code | `5` |
 | **Lookahead Days** | How many days ahead to fetch bookings | `90` |
@@ -146,9 +146,48 @@ To change any setting after setup: **Settings → Devices & Services → OwnerRe
 
 ---
 
+## Dashboard
+
+The integration ships a built-in **Guest Activity** dashboard (v2.0.16+). It is
+generated from your live entities each time it loads, so there are no entity IDs
+to copy and nothing to update after an upgrade. It shows the next booking, the
+current stay, same-day check-in alerts, lock programming health with a per-lock
+list, manual controls, lock control, recent unlock events and door activity.
+
+**As its own dashboard (Home Assistant 2026.5+):** Settings → Dashboards →
+**Add Dashboard** → under *Community dashboards*, pick **OwnerRez Guest
+Activity**.
+
+**On older versions, or by hand:** create an empty dashboard, open its raw
+configuration editor and use:
+
+```yaml
+strategy:
+  type: custom:ownerrez-lock-manager
+```
+
+**As a view inside an existing dashboard:** add a view and set it in YAML to:
+
+```yaml
+title: Guest Activity
+path: guest-activity
+icon: mdi:door-open
+strategy:
+  type: custom:ownerrez-lock-manager
+```
+
+With several properties, the dashboard has one view per property. To show a
+single property in a view, add `entry_id: <config entry id>` under `strategy`.
+
+To customize the layout, open the dashboard's ⋮ menu and choose **Take
+control**. This turns it into normal cards you can edit, but it no longer
+updates itself.
+
 ## Dashboard Cards
 
-A ready-to-use dashboard view is included below. You can paste this directly into a **Manual Card** (raw YAML editor) on any Lovelace dashboard.
+Prefer to build your own? The cards below can be pasted into a **Manual Card**
+(raw YAML editor). Entity IDs may differ on your system; check them in
+Settings → Entities.
 
 ### Full Property Dashboard
 
@@ -424,6 +463,12 @@ If you previously used `ownerrez_lock_manager.yaml` in your `/config/packages/` 
 ---
 
 ## Changelog
+
+### v2.0.16
+- Added a built-in **Guest Activity** dashboard: pick "OwnerRez Guest Activity" under Community dashboards in Add Dashboard (HA 2026.5+), or use `strategy: type: custom:ownerrez-lock-manager`. It is generated from live entities, so entity IDs never need editing
+- Fixed guest arrival detection on Z-Wave locks: keypad unlocks with the guest code were logged as "Unknown user" because Z-Wave JS reports the lock state before the notification naming the user slot. The integration now waits up to 5 seconds for that notification
+- Every integration alert (check-in, repairs, checkout, reminders, failures, guest arrived) now goes to the phone as well as Home Assistant notifications when a Mobile Notify Target is set; Guest Arrived is sent as high priority
+- Mobile Notify Target now lists mobile app phones (`notify.mobile_app_*`) and other notify targets, accepts a typed value, and can be cleared
 
 ### v2.0.15
 - Lock programming health now reads real slot contents from Z-Wave JS, so active codes no longer drop to "unknown" 10 minutes after programming and a slot only counts as programmed when it holds the current guest code

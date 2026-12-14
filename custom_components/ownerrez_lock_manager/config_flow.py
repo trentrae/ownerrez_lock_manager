@@ -13,7 +13,7 @@ import aiohttp
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import selector
 
@@ -55,6 +55,21 @@ def _as_entity_string(value: str | None) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+# Notify services that are not phone/push targets.
+_NON_TARGET_NOTIFY_SERVICES = {"send_message", "persistent_notification"}
+
+
+def _notify_targets(hass: HomeAssistant) -> list[str]:
+    """List notify services (e.g. notify.mobile_app_phone) and notify entities."""
+    services = [
+        f"notify.{name}"
+        for name in hass.services.async_services_for_domain("notify")
+        if name not in _NON_TARGET_NOTIFY_SERVICES
+    ]
+    entities = hass.states.async_entity_ids("notify")
+    return sorted(set(services) | set(entities))
+
+
 def _normalize_locks_input(user_input: dict) -> dict:
     """Normalize selector output to persisted config format."""
     normalized = dict(user_input)
@@ -65,7 +80,7 @@ def _normalize_locks_input(user_input: dict) -> dict:
 
 
 # Voluptuous schema for lock / advanced settings (reused in both flows)
-def _locks_schema(defaults: dict) -> vol.Schema:
+def _locks_schema(defaults: dict, notify_targets: list[str]) -> vol.Schema:
     lock_defaults = _as_entity_list(defaults.get(CONF_LOCK_ENTITIES, ""))
     primary_default = _as_entity_string(defaults.get(CONF_PRIMARY_LOCK, ""))
     notify_default = _as_entity_string(defaults.get(CONF_NOTIFY_SERVICE, ""))
@@ -86,10 +101,18 @@ def _locks_schema(defaults: dict) -> vol.Schema:
                 CONF_PRIMARY_LOCK,
                 default=primary_default,
             ): selector.EntitySelector(selector.EntitySelectorConfig(domain="lock")),
+            # Mobile app phones are notify services (notify.mobile_app_*), not
+            # entities, so list both and allow typing any other target.
             vol.Optional(
                 CONF_NOTIFY_SERVICE,
-                default=None if not notify_default else notify_default,
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="notify")),
+                description={"suggested_value": notify_default or None},
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=notify_targets,
+                    custom_value=True,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
             vol.Optional(
                 CONF_LOCK_SERVICE_TYPE,
                 default=defaults.get(CONF_LOCK_SERVICE_TYPE, LOCK_SERVICE_ZWAVE),
@@ -161,7 +184,7 @@ class OwnerRezConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="locks",
-            data_schema=_locks_schema({}),
+            data_schema=_locks_schema({}, _notify_targets(self.hass)),
             errors={},
         )
 
@@ -207,6 +230,6 @@ class OwnerRezOptionsFlow(config_entries.OptionsFlow):
 
         return self.async_show_form(
             step_id="init",
-            data_schema=_locks_schema(current),
+            data_schema=_locks_schema(current, _notify_targets(self.hass)),
             errors={},
         )
